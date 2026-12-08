@@ -659,12 +659,10 @@ EFIFdtUpdate (
 
 STATIC
 EFI_STATUS
-EFIAPI
-EfiDeviceTreeFixup (
-  IN EFI_DT_FIXUP_PROTOCOL  *This,
-  IN OUT VOID               *Dtb,
-  OUT UINTN                 *BufferSize,
-  IN UINT32                 Flags
+ApplyDeviceTreeFixups (
+  IN OUT VOID    *Dtb,
+  IN OUT UINTN   *BufferSize,
+  IN     UINT32  Flags
   )
 {
   UINTN  RequiredSize;
@@ -676,15 +674,24 @@ EfiDeviceTreeFixup (
     return EFI_INVALID_PARAMETER;
   }
 
-  if (fdt_check_header (Dtb)) {
+  if ((*BufferSize < FDT_V1_SIZE) || (fdt_magic (Dtb) != FDT_MAGIC)) {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  TotalSize = fdt_totalsize (Dtb);
+  if (TotalSize > *BufferSize) {
+    *BufferSize = TotalSize;
+    return EFI_BUFFER_TOO_SMALL;
+  }
+
+  if ((TotalSize < FDT_V17_SIZE) || (fdt_check_header (Dtb) != 0)) {
     return EFI_INVALID_PARAMETER;
   }
 
   if (Flags & EFI_DT_APPLY_FIXUPS) {
     // reserve more dtb space
-    RequiredSize = fdt_off_dt_strings (Dtb) +
+    RequiredSize = (UINTN)fdt_off_dt_strings (Dtb) +
                    fdt_size_dt_strings (Dtb) + 0x4000;
-    TotalSize = fdt_totalsize (Dtb);
     if (RequiredSize < TotalSize) {
       RequiredSize = TotalSize;
     }
@@ -694,8 +701,12 @@ EfiDeviceTreeFixup (
       return EFI_BUFFER_TOO_SMALL;
     }
 
-    // expand dtb size for further modification
-    fdt_set_totalsize (Dtb, *BufferSize);
+    // Expand the DTB for libfdt's read-write operations.
+    if ((*BufferSize > MAX_INT32) ||
+        (fdt_open_into (Dtb, Dtb, (INT32)*BufferSize) != 0))
+    {
+      return EFI_INVALID_PARAMETER;
+    }
     if (EFIFdtUpdate ((UINTN)Dtb, BufferSize)) {
       DEBUG ((DEBUG_ERROR, "failed to process device tree\n"));
       return EFI_INVALID_PARAMETER;
@@ -708,12 +719,50 @@ EfiDeviceTreeFixup (
   return EFI_SUCCESS;
 }
 
-//
-// fdt fixup Protocol instance
-//
+STATIC EFI_DT_FIXUP_PROTOCOL   mFdtFixup;
+STATIC EFI_DT_FIXUP_PROTOCOL2  mFdtFixup2;
+
+STATIC
+EFI_STATUS
+EFIAPI
+EfiDeviceTreeFixup (
+  IN EFI_DT_FIXUP_PROTOCOL  *This,
+  IN VOID                   *Dtb,
+  OUT UINTN                 *BufferSize,
+  IN UINT32                 Flags
+  )
+{
+  if (This != &mFdtFixup) {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  return ApplyDeviceTreeFixups (Dtb, BufferSize, Flags);
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+EfiDeviceTreeFixup2 (
+  IN     EFI_DT_FIXUP_PROTOCOL2  *This,
+  IN OUT VOID                    *Dtb,
+  IN OUT UINTN                   *BufferSize
+  )
+{
+  if (This != &mFdtFixup2) {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  return ApplyDeviceTreeFixups (Dtb, BufferSize, EFI_DT_APPLY_FIXUPS);
+}
+
 STATIC EFI_DT_FIXUP_PROTOCOL  mFdtFixup = {
   EFI_DT_FIXUP_PROTOCOL_REVISION,
   EfiDeviceTreeFixup
+};
+
+STATIC EFI_DT_FIXUP_PROTOCOL2  mFdtFixup2 = {
+  EFI_DT_FIXUP_PROTOCOL_REVISION,
+  EfiDeviceTreeFixup2
 };
 
 EFI_STATUS
@@ -725,22 +774,23 @@ FdtFixupInitialize (
 {
   EFI_STATUS  Status;
 
-  ASSERT_PROTOCOL_ALREADY_INSTALLED (NULL, &gEfiFdtFixupProtocolGuid);
-  Status = gBS->InstallMultipleProtocolInterfaces (
-                  &mHandle,
-                  &gEfiFdtFixupProtocolGuid,
-                  &mFdtFixup,
-                  NULL
-                  );
-  ASSERT_EFI_ERROR (Status);
-
-  // Locate the PlatformInfo protocol
   Status = gBS->LocateProtocol (
                   &gSpacemitPlatformInfoProtocolGuid,
                   NULL,
-                  (void **)&mPlatformInfoProtocol
+                  (VOID **)&mPlatformInfoProtocol
                   );
-  ASSERT_EFI_ERROR (Status);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
 
-  return Status;
+  ASSERT_PROTOCOL_ALREADY_INSTALLED (NULL, &gEfiFdtFixupProtocolGuid);
+  ASSERT_PROTOCOL_ALREADY_INSTALLED (NULL, &gEfiFdtFixupProtocol2Guid);
+  return gBS->InstallMultipleProtocolInterfaces (
+                &mHandle,
+                &gEfiFdtFixupProtocolGuid,
+                &mFdtFixup,
+                &gEfiFdtFixupProtocol2Guid,
+                &mFdtFixup2,
+                NULL
+                );
 }

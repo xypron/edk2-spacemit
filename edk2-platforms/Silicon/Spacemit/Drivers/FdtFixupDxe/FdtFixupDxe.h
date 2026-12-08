@@ -51,4 +51,20 @@ struct _EFI_DT_FIXUP_PROTOCOL {
   UINT64                         Revision;
   EFI_FDT_FIXUP_PROTOTOCL_FIXUP  Fixup;
   };
+
+typedef struct _EFI_DT_FIXUP_PROTOCOL2 EFI_DT_FIXUP_PROTOCOL2;
+
+typedef
+EFI_STATUS
+(EFIAPI *EFI_DT_FIXUP2)(
+  IN     EFI_DT_FIXUP_PROTOCOL2  *This,
+  IN OUT VOID                    *Dtb,
+  IN OUT UINTN                   *BufferSize
+  );
+
+struct _EFI_DT_FIXUP_PROTOCOL2 {
+  UINT64           Revision;
+  EFI_DT_FIXUP2    Fixup;
+};
+
 #endif // __FDT_FIXUP_DXE_H__
