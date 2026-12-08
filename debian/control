@@ -15,7 +15,7 @@ Rules-Requires-Root: no
 
 Package: edk2-spacemit
 Section: devel
-Architecture: any
+Architecture: all
 Multi-Arch: foreign
 Depends:
  ${misc:Depends},
