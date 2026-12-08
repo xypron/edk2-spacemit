@@ -1,3 +1,13 @@
+edk2-spacemit (0.0.9-7) resolute; urgency=medium
+
+  * FdtFixupDxe: publish both EFI Device Tree Fixup Protocol versions
+    so current boot loaders and legacy consumers can apply DT fixups.
+  * K3 Pico-ITX: describe the detected PCIe lane routing in the
+    OS-supplied device tree (M-key x4 or M-key x2 plus B-key x2).
+  * d/control: mark the firmware package Architecture: all.
+
+ -- Heinrich Schuchardt <heinrich.schuchardt@canonical.com>  Tue, 08 Dec 2026 14:59:46 +0100
+
 edk2-spacemit (0.0.9-6) resolute; urgency=medium
 
   * k3: sync upstream commits
