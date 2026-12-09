@@ -19,6 +19,10 @@
 
 #include <Protocol/PlatformInfo.h>
 #include <Protocol/GraphicsOutput.h>
+#include <Library/BaseMemoryLib.h>
+#include <Library/PcdLib.h>
+#include <Protocol/EmbeddedGpio.h>
+#include <K3/Library/K3PcieHostBridgeLib/K3PciePcdConfig.h>
 #include "FdtFixupDxe.h"
 
 #define SHIFT1  29
@@ -629,6 +633,428 @@ UpdatePlatformInfo (
   }
 }
 
+#define K3_PCIE_PHY_TYPE  2  // PHY_TYPE_PCIE in the DT binding
+
+/**
+  Test whether a node has the specified DT status string.
+
+  @param[in] Fdt    Device tree blob to inspect.
+  @param[in] Node   libfdt node offset within Fdt.
+  @param[in] Value  NUL-terminated status string to match exactly.
+
+  @retval TRUE   The status property matches Value, including its terminator.
+  @retval FALSE  The property is absent, malformed, or different.
+**/
+STATIC
+BOOLEAN
+FdtStatusIs (
+  IN CONST VOID   *Fdt,
+  IN INT32        Node,
+  IN CONST CHAR8  *Value
+  )
+{
+  CONST VOID  *Data;
+  INT32       Length;
+  UINTN       Size;
+
+  Data = fdt_getprop (Fdt, Node, "status", &Length);
+  Size = AsciiStrSize (Value);
+  return (Data != NULL) && (Length == (INT32)Size) && (CompareMem (Data, Value, Size) == 0);
+}
+
+/**
+  Test whether a DT node is enabled using the standard status convention.
+
+  @param[in] Fdt   Device tree blob to inspect.
+  @param[in] Node  libfdt node offset within Fdt.
+
+  @retval TRUE   Status is absent, "okay", or "ok".
+  @retval FALSE  The node is disabled or its status cannot be read.
+**/
+STATIC
+BOOLEAN
+FdtNodeIsAvailable (
+  IN CONST VOID  *Fdt,
+  IN INT32       Node
+  )
+{
+  INT32  Length;
+
+  return ((fdt_getprop (Fdt, Node, "status", &Length) == NULL) && (Length == -FDT_ERR_NOTFOUND)) ||
+         FdtStatusIs (Fdt, Node, "okay") || FdtStatusIs (Fdt, Node, "ok");
+}
+
+/**
+  Find a unique K3 PCIe host by its APMU system controller and register offset.
+
+  The host's spacemit,apmu cells identify its control registers, unlike the
+  combo PHY's property of the same name, which describes the lane layout.
+
+  @param[in] Fdt             Device tree blob to search.
+  @param[in] ApmuPhandle     Phandle of the APMU system controller.
+  @param[in] RegisterOffset  Host control register offset from the APMU base.
+
+  @return The host's libfdt node offset, or a negative libfdt error if the
+          match is missing, ambiguous, or the search fails.
+**/
+STATIC
+INT32
+FindK3PcieHost (
+  IN CONST VOID  *Fdt,
+  IN UINT32      ApmuPhandle,
+  IN UINT32      RegisterOffset
+  )
+{
+  INT32          Node;
+  INT32          Found;
+  INT32          Length;
+  CONST fdt32_t  *Data;
+
+  Found = -FDT_ERR_NOTFOUND;
+  Node  = -1;
+  while ((Node = fdt_node_offset_by_compatible (Fdt, Node, "spacemit,k3-pcie")) >= 0) {
+    Data = fdt_getprop (Fdt, Node, "spacemit,apmu", &Length);
+    if ((Data != NULL) && (Length == 2 * sizeof (*Data)) &&
+        (fdt32_to_cpu (Data[0]) == ApmuPhandle) &&
+        (fdt32_to_cpu (Data[1]) == RegisterOffset))
+    {
+      if (Found >= 0) {
+        return -FDT_ERR_BADVALUE;
+      }
+
+      Found = Node;
+    }
+  }
+
+  return (Node == -FDT_ERR_NOTFOUND) ? Found : Node;
+}
+
+/**
+  Find the root port used by the Linux K3 PCIe host driver.
+
+  The driver selects the host's first enabled child. Require that child
+  to be a pcie@ node; its phys property assigns PHYs to this host.
+
+  @param[in] Fdt   Device tree blob to search.
+  @param[in] Host  libfdt node offset of the PCIe host controller.
+
+  @return The root port's libfdt node offset, or a negative libfdt error if
+          no suitable child is found.
+**/
+STATIC
+INT32
+FindK3PcieRootPort (
+  IN CONST VOID  *Fdt,
+  IN INT32       Host
+  )
+{
+  INT32        Node;
+  CONST CHAR8  *Name;
+
+  // The host driver uses the first available child as the root port.
+  for (Node = fdt_first_subnode (Fdt, Host); Node >= 0; Node = fdt_next_subnode (Fdt, Node)) {
+    if (FdtNodeIsAvailable (Fdt, Node)) {
+      Name = fdt_get_name (Fdt, Node, NULL);
+      return ((Name != NULL) && (AsciiStrnCmp (Name, "pcie@", 5) == 0)) ? Node : -FDT_ERR_BADVALUE;
+    }
+  }
+
+  return Node;
+}
+
+/**
+  Describe the Pico-ITX M-key x2 and B-key x2 routing in the OS device tree.
+
+  Each combo PHY supplies two PCIe lanes. The unsplit DT assigns PHYs 0
+  and 1 to Port A (M-key x4). Move PHY 1 to Port B (B-key), enable that
+  host, and set the combo PHY's lane-layout bit consumed by Linux. Validate
+  the topology and save the optional PHY name before editing in place.
+  This function does not read the routing GPIO or program hardware.
+
+  The input DT must describe the unsplit topology as follows:
+  - An enabled spacemit,k3-combo-phy node with a phandle, #phy-cells = <2>,
+    and spacemit,apmu = <APMU-phandle layout>. The APMU phandle must resolve
+    to a node and layout bit 4 must select lane-share mode. If layout bit 3
+    already selects split mode, return without modifying the DT.
+  - Two distinct spacemit,k3-pcie hosts with spacemit,apmu = <APMU-phandle
+    register-offset>, matching PortARegister and PortBRegister. Port A is
+    enabled and Port B has status = "disabled".
+  - Each host's first enabled child is a pcie@ root port. Port A's phys is
+    <combo-phandle 0 2>, <combo-phandle 1 2>, where 2 means PHY_TYPE_PCIE.
+    Port B's phys is absent or <combo-phandle 1 2>. Existing host resources
+    and board wiring must be sufficient for Linux to bring up Port B;
+    this function creates no nodes and adds no clocks, resets, or supplies.
+  - Port A's num-lanes, if present, is <4>. Its optional phy-names contains
+    two NUL-terminated strings, in the same order as phys.
+
+  @param[in,out] Fdt        Writable DTB expanded by the fixup protocol, with
+                           space to add Port B's phys property if absent.
+  @param[in] PortARegister  Port A control register offset from the APMU base.
+  @param[in] PortBRegister  Port B control register offset from the APMU base.
+
+  @retval 0  The split was applied or the DT already selects split mode.
+  @return A negative libfdt error for unexpected topology, insufficient
+          space, allocation failure, or a property update failure.
+**/
+STATIC
+INT32
+SplitPicoItxPcieLanes (
+  IN OUT VOID    *Fdt,
+  IN     UINT32  PortARegister,
+  IN     UINT32  PortBRegister
+  )
+{
+  INT32          Combo;
+  INT32          HostA;
+  INT32          HostB;
+  INT32          RootA;
+  INT32          RootB;
+  INT32          Length;
+  INT32          Result;
+  CONST fdt32_t  *Data;
+  CONST CHAR8    *PhyName;
+  CHAR8          *FirstPhyName;
+  fdt32_t        Apmu[2];
+  fdt32_t        Phy[2][3];
+  UINT32         Phandle;
+  UINT32         Layout;
+  UINT32         StructSize;
+  INT32          OffsetDelta;
+  BOOLEAN        AddPortBPhy;
+  BOOLEAN        SetNumLanes;
+
+  Combo = fdt_node_offset_by_compatible (Fdt, -1, "spacemit,k3-combo-phy");
+  if (Combo < 0) {
+    return Combo;
+  }
+
+  Phandle = fdt_get_phandle (Fdt, Combo);
+  Data    = fdt_getprop (Fdt, Combo, "#phy-cells", &Length);
+  if (!FdtNodeIsAvailable (Fdt, Combo) || (Phandle == 0) || (Data == NULL) ||
+      (Length != sizeof (*Data)) || (fdt32_to_cpu (*Data) != 2))
+  {
+    return -FDT_ERR_BADVALUE;
+  }
+
+  Data = fdt_getprop (Fdt, Combo, "spacemit,apmu", &Length);
+  if ((Data == NULL) || (Length != sizeof (Apmu))) {
+    return -FDT_ERR_BADVALUE;
+  }
+
+  CopyMem (Apmu, Data, sizeof (Apmu));
+  Layout = fdt32_to_cpu (Apmu[1]);
+  if ((Layout & BIT3) != 0) {
+    return 0;
+  }
+
+  if (((Layout & BIT4) == 0) || (fdt_node_offset_by_phandle (Fdt, fdt32_to_cpu (Apmu[0])) < 0)) {
+    return -FDT_ERR_BADVALUE;
+  }
+
+  HostA = FindK3PcieHost (Fdt, fdt32_to_cpu (Apmu[0]), PortARegister);
+  HostB = FindK3PcieHost (Fdt, fdt32_to_cpu (Apmu[0]), PortBRegister);
+  if ((HostA < 0) || (HostB < 0)) {
+    return -FDT_ERR_NOTFOUND;
+  }
+
+  if (!FdtNodeIsAvailable (Fdt, HostA) || !FdtStatusIs (Fdt, HostB, "disabled")) {
+    return -FDT_ERR_BADVALUE;
+  }
+
+  RootA = FindK3PcieRootPort (Fdt, HostA);
+  RootB = FindK3PcieRootPort (Fdt, HostB);
+  if ((RootA < 0) || (RootB < 0)) {
+    return -FDT_ERR_NOTFOUND;
+  }
+
+  Phy[0][0] = cpu_to_fdt32 (Phandle);
+  Phy[0][1] = cpu_to_fdt32 (0);
+  Phy[0][2] = cpu_to_fdt32 (K3_PCIE_PHY_TYPE);
+  Phy[1][0] = Phy[0][0];
+  Phy[1][1] = cpu_to_fdt32 (1);
+  Phy[1][2] = Phy[0][2];
+
+  Data = fdt_getprop (Fdt, RootA, "phys", &Length);
+  if ((Data == NULL) || (Length != sizeof (Phy)) || (CompareMem (Data, Phy, sizeof (Phy)) != 0)) {
+    return -FDT_ERR_BADVALUE;
+  }
+
+  Data = fdt_getprop (Fdt, RootB, "phys", &Length);
+  AddPortBPhy = (Data == NULL) && (Length == -FDT_ERR_NOTFOUND);
+  if (!AddPortBPhy &&
+      ((Data == NULL) || (Length != sizeof (Phy[1])) || (CompareMem (Data, Phy[1], sizeof (Phy[1])) != 0)))
+  {
+    return -FDT_ERR_BADVALUE;
+  }
+
+  Data        = fdt_getprop (Fdt, HostA, "num-lanes", &Length);
+  SetNumLanes = (Data != NULL);
+  if (SetNumLanes ? ((Length != sizeof (*Data)) || (fdt32_to_cpu (*Data) != 4)) :
+                    (Length != -FDT_ERR_NOTFOUND))
+  {
+    return -FDT_ERR_BADVALUE;
+  }
+
+  // Validate the optional names and save PHY 0's name before editing the DT.
+  FirstPhyName = NULL;
+  Result       = fdt_stringlist_count (Fdt, RootA, "phy-names");
+  if (Result == 2) {
+    PhyName = fdt_stringlist_get (Fdt, RootA, "phy-names", 0, &Length);
+    if (PhyName == NULL) {
+      return Length;
+    }
+
+    FirstPhyName = AllocateCopyPool (Length + 1, PhyName);
+    if (FirstPhyName == NULL) {
+      return -FDT_ERR_NOSPACE;
+    }
+  } else if (Result != -FDT_ERR_NOTFOUND) {
+    return -FDT_ERR_BADVALUE;
+  }
+
+  // The protocol has expanded the DTB. Add the only growing property
+  // first, so a lack of space cannot leave the original routing changed.
+  if (AddPortBPhy) {
+    StructSize = fdt_size_dt_struct (Fdt);
+    Result     = fdt_setprop (Fdt, RootB, "phys", Phy[1], sizeof (Phy[1]));
+    if (Result != 0) {
+      if (FirstPhyName != NULL) {
+        FreePool (FirstPhyName);
+      }
+
+      return Result;
+    }
+
+    // The insertion is inside RootB, after the Port B host's offset.
+    OffsetDelta = (INT32)(fdt_size_dt_struct (Fdt) - StructSize);
+    if (Combo > RootB) {
+      Combo += OffsetDelta;
+    }
+
+    if (HostA > RootB) {
+      HostA += OffsetDelta;
+    }
+
+    if (RootA > RootB) {
+      RootA += OffsetDelta;
+    }
+  }
+
+  Apmu[1] = cpu_to_fdt32 (Layout | BIT3);
+  Result  = fdt_setprop_inplace (Fdt, Combo, "spacemit,apmu", Apmu, sizeof (Apmu));
+  if ((Result == 0) && SetNumLanes) {
+    Result = fdt_setprop_inplace_u32 (Fdt, HostA, "num-lanes", 2);
+  }
+
+  // Shrink existing properties from the highest node offset first so that
+  // each remaining edit can use the offset validated above.
+  if ((Result == 0) && (HostB > RootA)) {
+    Result = fdt_setprop_string (Fdt, HostB, "status", "okay");
+  }
+
+  if (Result == 0) {
+    Result = fdt_setprop (Fdt, RootA, "phys", Phy[0], sizeof (Phy[0]));
+  }
+
+  if (FirstPhyName != NULL) {
+    if (Result == 0) {
+      Result = fdt_setprop (Fdt, RootA, "phy-names", FirstPhyName, Length + 1);
+    }
+
+    FreePool (FirstPhyName);
+  }
+
+  if ((Result == 0) && (HostB < RootA)) {
+    Result = fdt_setprop_string (Fdt, HostB, "status", "okay");
+  }
+
+  return Result;
+}
+
+/**
+  Select the Pico-ITX PCIe DT topology from the board's lane-routing GPIO.
+
+  Detect B-key drive population from GPIO 89 (MUX_CPU_M2B2). The B-key
+  device's CFG0 signal controls the board's lane switches and is inverted
+  onto this GPIO: high indicates the B-key route and triggers the update
+  to Port A x2 plus Port B x2. Low leaves the M-key-only Port A x4 topology
+  unchanged. This detects physical routing, not successful PCIe enumeration;
+  split mode is selected even if the M-key slot is empty.
+
+  Use the GPIO, polarity, and host register addresses from the PCIe PCDs.
+  Require SKU 0 and root compatible spacemit,k3-pico-itx, plus the upstream
+  K3 nodes and topology documented by SplitPicoItxPcieLanes(). Leave other
+  boards, legacy DTs, and inactive or unreadable GPIOs alone.
+  Linux reprograms the lane mux from the DT, so update the DT, not hardware.
+
+  @param[in,out] Fdt  OS-supplied writable DTB expanded by the fixup protocol.
+**/
+STATIC
+VOID
+UpdatePicoItxPcieLaneMux (
+  IN OUT VOID  *Fdt
+  )
+{
+  CONST K3_PCIE_PORT_CONFIG_ARRAY  *Ports;
+  CONST K3_PCIE_PORT_RESOURCE      *PortA;
+  CONST K3_PCIE_PORT_RESOURCE      *PortB;
+  EMBEDDED_GPIO                    *Gpio;
+  EFI_STATUS                       Status;
+  UINTN                            Level;
+  UINT64                           ApmuBase;
+  INT32                            Result;
+
+  if ((LibPcdGetSku () != 0) ||
+      (fdt_node_check_compatible (Fdt, 0, "spacemit,k3-pico-itx") != 0) ||
+      (fdt_node_offset_by_compatible (Fdt, -1, "spacemit,k3-pcie") < 0) ||
+      (fdt_node_offset_by_compatible (Fdt, -1, "spacemit,k3-combo-phy") < 0))
+  {
+    return;
+  }
+
+  Ports = PcdGetPtr (PcdK3PciePortConfigs);
+  if ((Ports == NULL) || (Ports->Num < 2)) {
+    return;
+  }
+
+  PortA    = &Ports->Port[0];
+  PortB    = &Ports->Port[1];
+  ApmuBase = PcdGet64 (PcdSpacemitAPMURegBase);
+  if ((PortA->PortId != 0) || (PortB->PortId != 1) || (PortA->DeviceDetectGpio == 0) ||
+      (ApmuBase == 0) || (PortA->AppBase < ApmuBase) || (PortB->AppBase < ApmuBase) ||
+      (PortA->AppBase - ApmuBase > MAX_UINT32) || (PortB->AppBase - ApmuBase > MAX_UINT32))
+  {
+    return;
+  }
+
+  Status = gBS->LocateProtocol (&gEmbeddedGpioProtocolGuid, NULL, (VOID **)&Gpio);
+  if (!EFI_ERROR (Status)) {
+    Status = Gpio->Set (Gpio, PortA->DeviceDetectGpio, GPIO_MODE_INPUT);
+  }
+
+  if (!EFI_ERROR (Status)) {
+    Status = Gpio->Get (Gpio, PortA->DeviceDetectGpio, &Level);
+  }
+
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_WARN, "Pico-ITX PCIe: GPIO read failed: %r\n", Status));
+    return;
+  }
+
+  if ((Level != 0) != (PortA->DeviceDetectActiveLevel != 0)) {
+    return;
+  }
+
+  Result = SplitPicoItxPcieLanes (
+             Fdt,
+             (UINT32)(PortA->AppBase - ApmuBase),
+             (UINT32)(PortB->AppBase - ApmuBase)
+             );
+  if (Result != 0) {
+    DEBUG ((DEBUG_WARN, "Pico-ITX PCIe: DT fixup failed: %a\n", fdt_strerror (Result)));
+  }
+}
+
 STATIC
 EFI_STATUS
 EFIFdtUpdate (
@@ -651,6 +1077,7 @@ EFIFdtUpdate (
   UpdateMacAddr (Fdt);
   UpdateMemoryNode (Fdt);
   UpdateFramebufferNode (Fdt);
+  UpdatePicoItxPcieLaneMux (Fdt);
   UpdatePlatformInfo (Fdt);
 
   *DtbSize = (UINTN)fdt_totalsize (Fdt);
